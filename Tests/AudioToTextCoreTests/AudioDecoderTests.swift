@@ -52,9 +52,14 @@ struct AudioDecoderTests {
         let plain = try await AudioDecoder.decode(url: url)
         let padded = try await AudioDecoder.decode(url: url, leadingSilence: 0.5)
         let padding = AudioDecoder.sampleRate / 2
-        #expect(padded.count == plain.count + padding)
         #expect(padded.prefix(padding).allSatisfy { $0 == 0 })
-        #expect(Array(padded.dropFirst(padding)) == plain)
+        // How many samples the resampler flushes at the very end can differ
+        // between two reads of the same file (seen on GitHub's macOS runners),
+        // so compare the audio both reads share.
+        let body = padded.dropFirst(padding)
+        #expect(abs(body.count - plain.count) <= 32)
+        let shared = min(body.count, plain.count)
+        #expect(body.prefix(shared).elementsEqual(plain.prefix(shared)))
     }
 
     @Test func probesTracksAndRejectsMissingTrack() async throws {
