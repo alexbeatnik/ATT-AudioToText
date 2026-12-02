@@ -1,10 +1,14 @@
-# Зібраний бінарник
-/audiototext
+# Build output
+/.build/
+/dist/
+/.swiftpm/
+*.xcodeproj/
+DerivedData/
 
-# Каталог тимчасових/моделей
+# Models and partial downloads
 *.bin
 *.partial
 
-# OS / редактори
+# OS / editors
 .DS_Store
 *~

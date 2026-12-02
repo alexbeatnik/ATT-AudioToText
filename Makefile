@@ -1,36 +1,53 @@
-BINARY := audiototext
-PKG    := .
+APP := dist/AudioToText.app
 
-# Extra flags for the binary, e.g. `make run ARGS="-debug"`.
-ARGS   :=
+# Architectures for the app bundle; `make app ARCHS=arm64` builds a faster,
+# Apple-Silicon-only bundle for local testing.
+ARCHS ?= arm64 x86_64
 
-.PHONY: build run tidy vet clean model
+.PHONY: build app run install dmg test check format icon clean
 
-# Build. Fyne pulls in CGO + system GL/X11 dependencies; they are the same as
-# in OS-MANUL, so no extra setup is needed on the same machine.
+# Debug build of the executable (fast compile, no bundle).
 build:
-	go build -o $(BINARY) $(PKG)
+	swift build
 
-# Always rebuilds first (run depends on build), so a stale version won't run.
-# Pass arguments via ARGS.
-run: build
-	./$(BINARY) $(ARGS)
+# Self-contained, ad-hoc signed app bundle in dist/, with the speech model
+# inside. The model is downloaded once into .build/models and reused.
+# `make app MODEL=large-v3-turbo` bundles the full-precision variant (1.6 GB).
+MODEL ?= large-v3-turbo-q5_0
+app:
+	ARCHS="$(ARCHS)" MODEL="$(MODEL)" ./scripts/build-app.sh
 
-vet:
-	go vet ./...
+# Always rebuilds first, so a stale version won't run.
+run: app
+	open $(APP)
 
-tidy:
-	go mod tidy
+# Copy the app into /Applications (replacing an older copy).
+install: app
+	rm -rf /Applications/AudioToText.app
+	ditto $(APP) /Applications/AudioToText.app
+	@echo "Installed /Applications/AudioToText.app"
 
-# Convenience: download the `small` whisper model into the app cache so it
-# works out of the box. Override the model like this:
-#   make model MODEL=base
-MODEL ?= small
-model:
-	@mkdir -p $(HOME)/.cache/audiototext/models
-	@echo "Downloading ggml-$(MODEL).bin…"
-	@curl -L -o $(HOME)/.cache/audiototext/models/ggml-$(MODEL).bin \
-		https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-$(MODEL).bin
+# DMG + zip, named with the version, like the GitHub release.
+dmg: app
+	./scripts/package.sh
 
+test:
+	swift test
+
+# The gate every change must pass (same as CI).
+check:
+	swift build
+	swift format lint --strict --recursive Package.swift Sources Tests
+	swift test
+
+format:
+	swift format format --in-place --recursive Package.swift Sources Tests
+
+icon:
+	swift scripts/make-icon.swift Resources/AppIcon.icns
+
+# Keeps the downloaded model (.build/models) and the compiled ffmpeg
+# (.build/ffmpeg) so the next build doesn't fetch or compile them again.
 clean:
-	rm -f $(BINARY)
+	rm -rf dist
+	find .build -mindepth 1 -maxdepth 1 ! -name models ! -name ffmpeg -exec rm -rf {} + 2>/dev/null || true

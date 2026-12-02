@@ -1,0 +1,160 @@
+name: Release
+
+# Push a tag like v1.2.0 to publish a GitHub Release with the DMG and zip.
+#
+# Optional signing + notarization (otherwise the app is ad-hoc signed and users
+# approve it once in System Settings → Privacy & Security). Repository secrets:
+#   MACOS_CERTIFICATE_P12       base64 of a "Developer ID Application" .p12
+#   MACOS_CERTIFICATE_PASSWORD  password of that .p12
+#   NOTARY_APPLE_ID             Apple ID email used for notarization
+#   NOTARY_TEAM_ID              10-character Team ID
+#   NOTARY_PASSWORD             app-specific password for that Apple ID
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and release, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+      HAS_NOTARY: ${{ secrets.NOTARY_APPLE_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Cache SwiftPM artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+
+      # The bundled model (~550 MB) is downloaded once and reused; its SHA-256
+      # is pinned in scripts/fetch-model.sh, which is part of the key.
+      - name: Cache bundled model
+        uses: actions/cache@v4
+        with:
+          path: .build/models
+          key: model-${{ hashFiles('scripts/fetch-model.sh') }}
+
+      # The bundled decode-only ffmpeg takes a few minutes to compile. Its
+      # source checksum and configure flags live in the script, so any change
+      # there rebuilds it.
+      - name: Cache bundled ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: .build/ffmpeg
+          key: ffmpeg-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Import signing certificate
+        if: env.HAS_CERT == 'true'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(uuidgen)
+          echo "$P12" | base64 --decode >"$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" | grep "Developer ID Application" | head -1 | sed -E 's/.*"(.*)"/\1/')
+          echo "SIGN_IDENTITY=$identity" >>"$GITHUB_ENV"
+          rm "$RUNNER_TEMP/cert.p12"
+
+      - name: Build app bundle
+        run: VERSION="${TAG#v}" ./scripts/build-app.sh
+
+      # Real end-to-end run of the bundled app and model. CPU mode, because
+      # runner VMs have no usable Metal GPU.
+      - name: Smoke test (transcribe with the bundled model)
+        run: |
+          say -o "$RUNNER_TEMP/smoke.aiff" "The weather today is sunny and warm."
+          dist/AudioToText.app/Contents/MacOS/AudioToText --transcribe "$RUNNER_TEMP/smoke.aiff" --language en --cpu | tee "$RUNNER_TEMP/smoke.txt"
+          grep -qi "weather" "$RUNNER_TEMP/smoke.txt"
+
+      # mkv goes through the ffmpeg inside the app. The fixture has two audio
+      # tracks and only the second one mentions the weather.
+      - name: Smoke test (mkv, second audio track, bundled ffmpeg)
+        run: |
+          app=dist/AudioToText.app/Contents/MacOS/AudioToText
+          $app --transcribe Tests/Fixtures/two-tracks.mkv --list-tracks
+          $app --transcribe Tests/Fixtures/two-tracks.mkv --track 2 --cpu | tee "$RUNNER_TEMP/mkv.txt"
+          grep -qi "weather" "$RUNNER_TEMP/mkv.txt"
+
+      - name: Notarize app
+        if: env.HAS_CERT == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          ditto -c -k --keepParent dist/AudioToText.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --wait \
+            --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+          xcrun stapler staple dist/AudioToText.app
+
+      - name: Package
+        run: ./scripts/package.sh
+
+      - name: Notarize DMG
+        if: env.HAS_CERT == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          dmg=$(ls dist/*.dmg)
+          xcrun notarytool submit "$dmg" --wait \
+            --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+          xcrun stapler staple "$dmg"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$HAS_NOTARY" == "true" && "$HAS_CERT" == "true" ]]; then
+            install_note="Signed and notarized — open the DMG and drag AudioToText to Applications."
+          else
+            install_note=$(cat <<'EOF'
+          Open the DMG and drag **AudioToText** to **Applications**.
+
+          This build is not notarized by Apple, so the first launch needs one extra step:
+          open the app, click **Done** on the warning, then go to **System Settings → Privacy & Security**
+          and click **Open Anyway**. Alternatively run once in Terminal:
+          `xattr -dr com.apple.quarantine /Applications/AudioToText.app`
+          EOF
+            )
+          fi
+          notes="$install_note
+
+          Requires macOS 14 or later. Universal: Apple Silicon and Intel.
+          The Large v3 Turbo speech model is built in: no downloads, works fully offline.
+          MKV, AVI, WebM and WMA open too, through a decode-only FFmpeg (LGPL) inside the app."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.dmg dist/*.zip --clobber
+          else
+            gh release create "$TAG" dist/*.dmg dist/*.zip --title "AudioToText ${TAG#v}" --notes "$notes" --generate-notes
+          fi
+
+      - name: Clean up keychain
+        if: always() && env.HAS_CERT == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true

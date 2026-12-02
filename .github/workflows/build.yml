@@ -1,0 +1,80 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build number = commit count
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Cache SwiftPM artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+
+      # The bundled model (~550 MB) is downloaded once and reused; its SHA-256
+      # is pinned in scripts/fetch-model.sh, which is part of the key.
+      - name: Cache bundled model
+        uses: actions/cache@v4
+        with:
+          path: .build/models
+          key: model-${{ hashFiles('scripts/fetch-model.sh') }}
+
+      # The bundled decode-only ffmpeg takes a few minutes to compile. Its
+      # source checksum and configure flags live in the script, so any change
+      # there rebuilds it.
+      - name: Cache bundled ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: .build/ffmpeg
+          key: ffmpeg-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Format check
+        run: swift format lint --strict --recursive Package.swift Sources Tests
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Build app bundle
+        run: ./scripts/build-app.sh
+
+      # Real end-to-end run of the bundled app and model. CPU mode, because
+      # runner VMs have no usable Metal GPU.
+      - name: Smoke test (transcribe with the bundled model)
+        run: |
+          say -o "$RUNNER_TEMP/smoke.aiff" "The weather today is sunny and warm."
+          dist/AudioToText.app/Contents/MacOS/AudioToText --transcribe "$RUNNER_TEMP/smoke.aiff" --language en --cpu | tee "$RUNNER_TEMP/smoke.txt"
+          grep -qi "weather" "$RUNNER_TEMP/smoke.txt"
+
+      # mkv goes through the ffmpeg inside the app. The fixture has two audio
+      # tracks and only the second one mentions the weather.
+      - name: Smoke test (mkv, second audio track, bundled ffmpeg)
+        run: |
+          app=dist/AudioToText.app/Contents/MacOS/AudioToText
+          $app --transcribe Tests/Fixtures/two-tracks.mkv --list-tracks
+          $app --transcribe Tests/Fixtures/two-tracks.mkv --track 2 --cpu | tee "$RUNNER_TEMP/mkv.txt"
+          grep -qi "weather" "$RUNNER_TEMP/mkv.txt"
+
+      - name: Package
+        run: ./scripts/package.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AudioToText-${{ github.sha }}
+          path: dist/*.dmg
+          retention-days: 14
